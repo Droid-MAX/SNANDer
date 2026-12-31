@@ -70,6 +70,7 @@
 #define SR_BP0				4	/* Block protect 0 */
 #define SR_BP1				8	/* Block protect 1 */
 #define SR_BP2				0x10	/* Block protect 2 */
+#define SR_BP3				0x20	/* Block protect 3 (e.g. MX25V1006F) */
 #define SR_EPE				0x20	/* Erase/Program error */
 #define SR_SRWD				0x80	/* SR write protect */
 
@@ -136,6 +137,11 @@ struct chip_info {
 
 struct chip_info *spi_chip_info;
 
+static inline int snor_is_mx25v1006f(void)
+{
+	return spi_chip_info && strcmp(spi_chip_info->name, "MX25V1006F") == 0;
+}
+
 static int snor_wait_ready(int sleep_ms);
 static int snor_read_sr(u8 *val);
 static int snor_write_sr(u8 *val);
@@ -167,15 +173,23 @@ static inline void snor_write_disable(void)
 static inline int snor_unprotect(void)
 {
 	u8 sr = 0;
+	u8 bp_mask = SR_BP0 | SR_BP1 | SR_BP2;
+
+	if (snor_is_mx25v1006f())
+		bp_mask |= SR_BP3;
 
 	if (snor_read_sr(&sr) < 0) {
 		printf("%s: read_sr fail: %x\n", __func__, sr);
 		return -1;
 	}
 
-	if ((sr & (SR_BP0 | SR_BP1 | SR_BP2)) != 0) {
+	if ((sr & bp_mask) != 0) {
 		sr = 0;
-		snor_write_sr(&sr);
+		snor_write_enable();
+		if (snor_write_sr(&sr) < 0)
+			return -1;
+		if (snor_wait_ready(1) < 0)
+			return -1;
 	}
 	return 0;
 }
@@ -209,7 +223,7 @@ static int snor_wait_ready(int sleep_ms)
 		if (ret < 0)
 			break;
 		else if (!(sr & SR_WIP)) {
-			if (sr & SR_EPE) {
+			if (!snor_is_mx25v1006f() && (sr & SR_EPE)) {
 				printf("%s: Erase/Program error detected: 0x%x\n", __func__, sr);
 			}
 			if (write_timing_active && wait_start)
@@ -358,8 +372,8 @@ static int full_erase_chip(void)
 		return -1;
 
 	/* Send write enable, then erase commands. */
-	snor_write_enable();
 	snor_unprotect();
+	snor_write_enable();
 
 	SPI_CONTROLLER_Chip_Select_Low();
 	SPI_CONTROLLER_Write_One_Byte(OPCODE_BE1);
@@ -426,6 +440,7 @@ static struct chip_info chips_data [] = {
 	{ "GD25F256F",		0xc8, 0x43190000, 64 * 1024, 512, 1 },
 	{ "GD25Q256CSIG",	0xc8, 0x4019c840, 64 * 1024, 512, 1 },
 
+	{ "MX25V1006F",		0xc2, 0x2011c220, 64 * 1024, 2,   0 },
 	{ "MX25L4005A",		0xc2, 0x2013c220, 64 * 1024, 8,   0 },
 	{ "MX25L8005M",		0xc2, 0x2014c220, 64 * 1024, 16,  0 },
 	{ "MX25L1605D",		0xc2, 0x2015c220, 64 * 1024, 32,  0 },
