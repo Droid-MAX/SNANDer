@@ -395,6 +395,21 @@ int ch347_set_spispeed(const char *speed_str)
 	return -1;
 }
 
+int ch347_get_spispeed(void)
+{
+	return ch347_spispeed;
+}
+
+int ch347_reconfig_spispeed(const char *speed_str)
+{
+	if (ch347_set_spispeed(speed_str) < 0)
+		return -1;
+	if (config_stream(ch347_spispeed) < 0)
+		return -1;
+	printf("SPI speed adjusted to %s.\n", ch347_spispeed_name);
+	return 0;
+}
+
 /*   Set the I2C bus speed (speed(b1b0): 0 = 20kHz; 1 = 100kHz, 2 = 400kHz, 3 = 750kHz).
  *   Set the SPI bus data width (speed(b2): 0 = Single, 1 = Double).  */
 int config_stream(unsigned int speed)
