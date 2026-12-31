@@ -22,6 +22,7 @@
 #include <stdbool.h>
 #include <sys/time.h>
 #include "spi_controller.h"
+#include "ch347_spi.h"
 #include "snorcmd_api.h"
 #include "types.h"
 #include "timer.h"
@@ -59,6 +60,8 @@
 #define OPCODE_QPP			0x32	/* Quad Page Programing */
 
 #define OPCODE_CLSR			0x30
+#define OPCODE_RDCR			0x15	/* Read Configuration Register (Macronix) */
+#define OPCODE_RDSCUR			0x2B	/* Read Security Register (Macronix) */
 #define OPCODE_RCR			0x35	/* Read Configuration Register */
 
 #define OPCODE_BRRD			0x16
@@ -70,9 +73,15 @@
 #define SR_BP0				4	/* Block protect 0 */
 #define SR_BP1				8	/* Block protect 1 */
 #define SR_BP2				0x10	/* Block protect 2 */
-#define SR_BP3				0x20	/* Block protect 3 (e.g. MX25V1006F) */
+#define SR_BP3				0x20	/* Block protect 3 (e.g. MX25V1006F, MX25U12872F) */
 #define SR_EPE				0x20	/* Erase/Program error */
+#define SR_QE				0x40	/* Quad Enable (fixed 1 on MX25U12872F) */
 #define SR_SRWD				0x80	/* SR write protect */
+
+/* Macronix Security Register (RDSCUR 0x2B) bits for MX25U12872F. */
+#define SCUR_P_FAIL			0x20
+#define SCUR_E_FAIL			0x40
+#define SCUR_WPSEL			0x80
 
 #define snor_dbg(args...)
 /* #define snor_dbg(args...) do { if (1) printf(args); } while(0) */
@@ -142,9 +151,15 @@ static inline int snor_is_mx25v1006f(void)
 	return spi_chip_info && strcmp(spi_chip_info->name, "MX25V1006F") == 0;
 }
 
+static inline int snor_is_mx25u12872f(void)
+{
+	return spi_chip_info && strcmp(spi_chip_info->name, "MX25U12872F") == 0;
+}
+
 static int snor_wait_ready(int sleep_ms);
 static int snor_read_sr(u8 *val);
 static int snor_write_sr(u8 *val);
+static int snor_read_rg(u8 code, u8 *val);
 
 extern unsigned int bsize;
 
@@ -166,6 +181,45 @@ static inline void snor_write_disable(void)
 	SPI_CONTROLLER_Chip_Select_High();
 }
 
+static int snor_check_mx25u12872f_scur(const char *op)
+{
+	u8 scur = 0;
+
+	if (!snor_is_mx25u12872f())
+		return 0;
+	if (snor_read_rg(OPCODE_RDSCUR, &scur) < 0)
+		return -1;
+	if (scur & (SCUR_E_FAIL | SCUR_P_FAIL)) {
+		printf("%s: MX25U12872F %s fail detected (SCUR=0x%02x%s%s)\n",
+		       __func__, op, scur,
+		       (scur & SCUR_E_FAIL) ? " E_FAIL" : "",
+		       (scur & SCUR_P_FAIL) ? " P_FAIL" : "");
+		return -1;
+	}
+	return 0;
+}
+
+static void snor_print_mx25u12872f_info(void)
+{
+	u8 sr = 0, cr = 0, scur = 0;
+
+	if (snor_read_sr(&sr) < 0)
+		return;
+	if (snor_read_rg(OPCODE_RDCR, &cr) < 0)
+		return;
+	if (snor_read_rg(OPCODE_RDSCUR, &scur) < 0)
+		return;
+
+	printf("MX25U12872F status: SR=0x%02x (QE=%d BP=0x%x), CR=0x%02x (TB=%d DC=%d ODS=%d), SCUR=0x%02x (WPSEL=%d E_FAIL=%d P_FAIL=%d)\n",
+	       sr, (sr & SR_QE) ? 1 : 0, (sr >> 2) & 0x0f,
+	       cr, (cr >> 3) & 1, (cr >> 6) & 3, cr & 7,
+	       scur, (scur & SCUR_WPSEL) ? 1 : 0,
+	       (scur & SCUR_E_FAIL) ? 1 : 0,
+	       (scur & SCUR_P_FAIL) ? 1 : 0);
+	if (scur & SCUR_WPSEL)
+		printf("Warning: MX25U12872F WPSEL=1 (Advanced Sector Protection active; BP bits are ignored).\n");
+}
+
 /*
  * Set all sectors (global) unprotected if they are protected.
  * Returns negative if error occurred.
@@ -175,8 +229,16 @@ static inline int snor_unprotect(void)
 	u8 sr = 0;
 	u8 bp_mask = SR_BP0 | SR_BP1 | SR_BP2;
 
-	if (snor_is_mx25v1006f())
+	if (snor_is_mx25v1006f() || snor_is_mx25u12872f())
 		bp_mask |= SR_BP3;
+
+	if (snor_is_mx25u12872f()) {
+		u8 scur = 0;
+		if (snor_read_rg(OPCODE_RDSCUR, &scur) == 0 && (scur & SCUR_WPSEL)) {
+			printf("%s: Warning: WPSEL=1 (Advanced Sector Protection mode active; BP bits ignored).\n", __func__);
+			return 0;
+		}
+	}
 
 	if (snor_read_sr(&sr) < 0) {
 		printf("%s: read_sr fail: %x\n", __func__, sr);
@@ -184,7 +246,7 @@ static inline int snor_unprotect(void)
 	}
 
 	if ((sr & bp_mask) != 0) {
-		sr = 0;
+		sr = snor_is_mx25u12872f() ? SR_QE : 0;
 		snor_write_enable();
 		if (snor_write_sr(&sr) < 0)
 			return -1;
@@ -223,7 +285,7 @@ static int snor_wait_ready(int sleep_ms)
 		if (ret < 0)
 			break;
 		else if (!(sr & SR_WIP)) {
-			if (!snor_is_mx25v1006f() && (sr & SR_EPE)) {
+			if (!snor_is_mx25v1006f() && !snor_is_mx25u12872f() && (sr & SR_EPE)) {
 				printf("%s: Erase/Program error detected: 0x%x\n", __func__, sr);
 			}
 			if (write_timing_active && wait_start)
@@ -356,7 +418,11 @@ static int snor_erase_sector(unsigned long offset)
 
 	SPI_CONTROLLER_Chip_Select_High();
 
-	snor_wait_ready(950);
+	if (snor_wait_ready(950))
+		return -1;
+
+	if (snor_check_mx25u12872f_scur("erase") < 0)
+		return -1;
 
 	if (spi_chip_info->addr4b)
 		snor_4byte_mode(0);
@@ -379,7 +445,10 @@ static int full_erase_chip(void)
 	SPI_CONTROLLER_Write_One_Byte(OPCODE_BE1);
 	SPI_CONTROLLER_Chip_Select_High();
 
-	snor_wait_ready(950);
+	if (snor_wait_ready(950))
+		return -1;
+	if (snor_check_mx25u12872f_scur("chip erase") < 0)
+		return -1;
 	snor_write_disable();
 	timer_end();
 
@@ -450,6 +519,7 @@ static struct chip_info chips_data [] = {
 	{ "MX25L6405D",		0xc2, 0x2017c220, 64 * 1024, 128, 0 },
 	{ "MX25U6435F",		0xc2, 0x2537c220, 64 * 1024, 128, 0 },
 	{ "MX25L12805D",	0xc2, 0x2018c220, 64 * 1024, 256, 0 },
+	{ "MX25U12872F",	0xc2, 0x2538c225, 64 * 1024, 256, 0 },
 	{ "MX25U12835F",	0xc2, 0x2538c220, 64 * 1024, 256, 0 },
 	{ "MX25L25635E",	0xc2, 0x2019c220, 64 * 1024, 512, 1 },
 	{ "MX25U25643G",	0xc2, 0x2539c220, 64 * 1024, 512, 1 },
@@ -814,6 +884,14 @@ long snor_init(void)
 
 	bsize = spi_chip_info->sector_size;
 
+	if (snor_is_mx25u12872f()) {
+		if (ch347_get_spispeed() == 0) {
+			printf("MX25U12872F: READ(0x03) max is 50MHz; lowering default 60M to 30M.\n");
+			ch347_reconfig_spispeed("30M");
+		}
+		snor_print_mx25u12872f_info();
+	}
+
 	return spi_chip_info->sector_size * spi_chip_info->n_sectors;
 }
 
@@ -1057,6 +1135,11 @@ int snor_write(unsigned char *buf, unsigned long to, unsigned long len)
 		snor_4byte_mode(0);
 
 	snor_write_disable();
+
+	if (snor_check_mx25u12872f_scur("program") < 0) {
+		free(write_buf);
+		return -1;
+	}
 
 	printf("Written 100%% [%ld] of [%ld] bytes      \n", plen - len, plen);
 	timer_end();
